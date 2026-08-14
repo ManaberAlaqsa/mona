@@ -1,0 +1,112 @@
+rules_version = '2';
+
+// ORIANA — Firestore Security Rules
+//
+// Authorization is enforced HERE, not in the React app. The client hides
+// buttons for convenience, but every read/write is re-checked against the
+// signed-in user's role + branch as stored in /users/{uid}. Never relax
+// these rules to "unblock" the frontend — fix the data model instead.
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function userDoc() {
+      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
+    }
+
+    function role() {
+      return isSignedIn() ? userDoc().role : null;
+    }
+
+    function isActive() {
+      return isSignedIn() && userDoc().active == true;
+    }
+
+    function isOwnerOrManager() {
+      return role() in ['owner', 'manager'];
+    }
+
+    // Owner sees every branch; everyone else is pinned to their own.
+    function inUserBranch(branchId) {
+      return role() == 'owner' || userDoc().branchId == branchId;
+    }
+
+    function hasAnyRole(roles) {
+      return role() in roles;
+    }
+
+    // ── users ───────────────────────────────────────────────
+    match /users/{uid} {
+      allow read: if isSignedIn() && (request.auth.uid == uid || isOwnerOrManager());
+      allow create, update: if isOwnerOrManager();
+      allow delete: if false; // soft delete via `active: false` only
+    }
+
+    // ── branches ────────────────────────────────────────────
+    match /branches/{branchId} {
+      allow read: if isSignedIn();
+      allow write: if isActive() && isOwnerOrManager();
+    }
+
+    // ── categories ──────────────────────────────────────────
+    match /categories/{id} {
+      allow read: if isSignedIn() && inUserBranch(resource.data.branchId);
+      allow create: if isActive() && isOwnerOrManager() && inUserBranch(request.resource.data.branchId);
+      allow update, delete: if isActive() && isOwnerOrManager() && inUserBranch(resource.data.branchId);
+    }
+
+    // ── products ────────────────────────────────────────────
+    match /products/{id} {
+      allow read: if isSignedIn() && inUserBranch(resource.data.branchId);
+      allow create: if isActive() && isOwnerOrManager() && inUserBranch(request.resource.data.branchId);
+      allow update, delete: if isActive() && isOwnerOrManager() && inUserBranch(resource.data.branchId);
+    }
+
+    // ── tables ──────────────────────────────────────────────
+    match /tables/{id} {
+      allow read: if isSignedIn() && inUserBranch(resource.data.branchId);
+      allow create: if isActive() && isOwnerOrManager() && inUserBranch(request.resource.data.branchId);
+      allow update: if isActive()
+        && hasAnyRole(['owner', 'manager', 'cashier', 'waiter'])
+        && inUserBranch(resource.data.branchId);
+      allow delete: if isActive() && isOwnerOrManager() && inUserBranch(resource.data.branchId);
+    }
+
+    // ── orders ──────────────────────────────────────────────
+    match /orders/{id} {
+      allow read: if isSignedIn() && inUserBranch(resource.data.branchId);
+      allow create: if isActive()
+        && hasAnyRole(['owner', 'manager', 'cashier', 'waiter'])
+        && inUserBranch(request.resource.data.branchId);
+      allow update: if isActive()
+        && hasAnyRole(['owner', 'manager', 'cashier', 'waiter', 'kitchen', 'driver'])
+        && inUserBranch(resource.data.branchId);
+      allow delete: if false; // orders are cancelled/refunded, never deleted
+    }
+
+    // ── counters (order-number sequence, one doc per branch) ─
+    match /counters/{id} {
+      allow read: if isSignedIn();
+      allow write: if isActive() && hasAnyRole(['owner', 'manager', 'cashier', 'waiter']);
+    }
+
+    // ── audit_logs ──────────────────────────────────────────
+    match /audit_logs/{id} {
+      allow read: if isActive() && isOwnerOrManager() && inUserBranch(resource.data.branchId);
+      allow create: if isSignedIn() && request.resource.data.userId == request.auth.uid;
+      allow update, delete: if false; // audit trail is append-only
+    }
+
+    // Catch-all: everything else defaults closed until its module ships
+    // its own explicit rule block above (inventory, suppliers, purchases,
+    // customers, loyalty, promotions, delivery, employees, attendance,
+    // payments, expenses, reviews, complaints, notifications, settings).
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
